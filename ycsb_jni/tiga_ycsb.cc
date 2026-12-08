@@ -452,6 +452,7 @@ public:
     int setOpenLoopArrival(int mode);
 
     uint32_t AcquireLane();
+    void ReleaseLane(uint32_t lane);
 
   private:
     // Transaction types of YCSBStateMachine
@@ -547,6 +548,9 @@ public:
     uint32_t handleNum_ = 0;
     uint32_t lanesStarted_ = 1;  // lane 0 is connected at creation
     std::mutex laneMtx_;
+    // Lanes of the closed handles, reused by the next ones (with one lane
+    // per handle only)
+    std::vector<uint32_t> freeLanes_;
     std::atomic<int32_t> outstanding_{0};
     std::vector<OpenLoopSample> samples_;
     std::mutex samplesMtx_;
@@ -660,12 +664,20 @@ class TigaYcsbClientRef : public BaseYcsbClient {
   public:
     TigaYcsbClientRef(TigaYcsbClient* client) : client_(client) {}
 
+    // The shared client lives as long as the process, even when its last
+    // handle is closed: YCSB closes every handle at the end of its warm-up and
+    // opens new ones for the measured phase, and destroying the client in
+    // between is unsafe.  ~TigaCommunicator does not stop the poller threads
+    // of its lanes, so a reply to a request still in flight when the warm-up
+    // ends ran its callback on the freed coordinators and GlobalInfo, which
+    // aborted the client (std::system_error: Invalid argument) as the
+    // measured phase started.
     ~TigaYcsbClientRef() override {
-        std::lock_guard<std::mutex> lock(sharedMtx);
-        if (--sharedRefs == 0) {
-            delete sharedClient;
-            sharedClient = nullptr;
+        if (lane_ != UINT32_MAX) {
+            client_->ReleaseLane(lane_);
         }
+        std::lock_guard<std::mutex> lock(sharedMtx);
+        --sharedRefs;
     }
 
     int execute(uint32_t txnType, const std::string& key, JNIEnv* env, jobject jfields, jobject jmap) override {
@@ -731,12 +743,20 @@ BaseYcsbClient* createTigaClient(const std::string& configPath) {
 
 // Called once per handle, on its first request.  Lane 0 is connected at
 // creation; the others are connected here, by the threads that need them and
-// in parallel.
+// in parallel.  A lane released by a closed handle is reused first: YCSB
+// opens new handles for each phase (warm-up, measurement), and connecting new
+// lanes for them would double the connections (and poller threads) of the
+// process, i.e., the clients of every server.
 uint32_t TigaYcsbClient::AcquireLane() {
     uint32_t handle;
     bool add = false;
     {
         std::lock_guard<std::mutex> lock(laneMtx_);
+        if (ioLanes_ == 0 && !freeLanes_.empty()) {
+            uint32_t lane = freeLanes_.back();
+            freeLanes_.pop_back();
+            return lane;
+        }
         handle = handleNum_++;
         if (handle > 0 && (ioLanes_ == 0 || lanesStarted_ < ioLanes_)) {
             lanesStarted_++;
@@ -753,6 +773,16 @@ uint32_t TigaYcsbClient::AcquireLane() {
     uint32_t lane = handle % ioLanes_;
     comm_->WaitLane(lane);
     return lane;
+}
+
+// Called when a handle is closed: its thread no longer sends.  Its lane's
+// coordinators stay in the pool (those of requests that timed out are not
+// there, see Submit).  Shared lanes (ycsb.io_lanes) are not released.
+void TigaYcsbClient::ReleaseLane(uint32_t lane) {
+    std::lock_guard<std::mutex> lock(laneMtx_);
+    if (ioLanes_ == 0) {
+        freeLanes_.push_back(lane);
+    }
 }
 
 void TigaYcsbClient::PushCoordinator(TigaCoordinator* coo) {

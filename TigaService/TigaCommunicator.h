@@ -6,7 +6,9 @@
 #include "TigaMessage.h"
 #include "TigaServiceImpl.h"
 
-#define MAX_LANE_NUM (1024)
+// A YCSB client has one lane per thread (see ycsb_jni/tiga_ycsb.cc), and
+// calvin_ubench.sh runs up to calvin.max_threads (4096) threads per site.
+#define MAX_LANE_NUM (8192)
 
 // A communicator holds one or more lanes.  A lane is a poller thread and one
 // connection to every replica: requests sent on a lane are written, and their
